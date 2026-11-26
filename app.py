@@ -30,6 +30,23 @@ st.set_page_config(
 
 SHEET_ID = "1uMm1bqAnVb7Qro8biw7xX6NT4QdURD5ILOQy3CwGy_4"
 
+COLUMNS_SCHEMA = [
+    "ID",
+    "Titre",
+    "Année",
+    "KM",
+    "Prix",
+    "Ville",
+    "Téléphone",
+    "Email",
+    "Lien",
+    "Page",
+    "Statut",
+    "Conseiller",
+    "Dernière action",
+    "Commentaires",
+]
+
 
 @st.cache_resource
 def get_google_sheet():
@@ -81,6 +98,215 @@ def clean_text_key(text):
   return re.sub(r"[^a-z0-9]", "", str(text).lower())
 
 
+def parse_single_autoscout_url(url):
+  """Scrape une page d'annonce AutoScout24 unitaire via JSON-LD et fallback HTML."""
+  headers = {
+      "User-Agent": (
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,"
+          " like Gecko) Chrome/122.0.0.0 Safari/537.36"
+      ),
+      "Accept-Language": "fr-FR,fr;q=0.9,nl;q=0.8",
+  }
+  clean_url = url.strip().split("?")[0]
+  response = requests.get(clean_url, headers=headers, timeout=15)
+  if response.status_code != 200:
+    raise ValueError(
+        f"Impossible d'accéder à l'annonce (Code HTTP {response.status_code})."
+    )
+
+  soup = BeautifulSoup(response.text, "html.parser")
+
+  titre = ""
+  annee = "N/C"
+  km = "N/C"
+  prix = "N/C"
+  ville = "Belgique (Import manuel)"
+
+  # 1. Extraction prioritaire via les blocs structurés JSON-LD d'AutoScout24
+  for script in soup.find_all("script", type="application/ld+json"):
+    try:
+      raw_json = script.string
+      if not raw_json:
+        continue
+      ld_data = json.loads(raw_json)
+      items = ld_data if isinstance(ld_data, list) else [ld_data]
+      for item in items:
+        if not isinstance(item, dict):
+          continue
+        item_type = str(item.get("@type", ""))
+        if any(t in item_type for t in ["Car", "Vehicle", "Product"]):
+          if item.get("name"):
+            titre = str(item["name"]).strip()
+
+          # Prix
+          offers = item.get("offers", {})
+          if isinstance(offers, list) and offers:
+            offers = offers[0]
+          if isinstance(offers, dict) and offers.get("price"):
+            p_clean = re.sub(r"[^\d]", "", str(offers["price"]))
+            if p_clean:
+              prix = p_clean
+
+          # Kilométrage
+          mileage = item.get("mileageFromOdometer", {})
+          if isinstance(mileage, dict) and mileage.get("value"):
+            km_clean = re.sub(r"[^\d]", "", str(mileage["value"]))
+            if km_clean:
+              km = km_clean
+          elif mileage:
+            km_clean = re.sub(r"[^\d]", "", str(mileage))
+            if km_clean:
+              km = km_clean
+
+          # Année
+          reg_date = (
+              item.get("dateVehicleFirstRegistered")
+              or item.get("vehicleModelDate")
+              or item.get("productionDate")
+          )
+          if reg_date:
+            match_y = re.search(r"(19|20)\d{2}", str(reg_date))
+            if match_y:
+              annee = match_y.group(0)
+
+          # Ville du vendeur
+          seller = (
+              offers.get("seller", {}) if isinstance(offers, dict) else {}
+          )
+          address = (
+              seller.get("address", {}) if isinstance(seller, dict) else {}
+          )
+          if isinstance(address, dict):
+            loc = address.get("addressLocality", "")
+            postal = address.get("postalCode", "")
+            if loc or postal:
+              ville = f"{postal} {loc}".strip()
+    except Exception:
+      continue
+
+  # 2. Fallback HTML si certains champs manquent dans le JSON-LD
+  if not titre:
+    h1 = soup.find("h1")
+    if h1:
+      titre = " ".join(h1.get_text(" ", strip=True).split())
+    elif soup.title:
+      titre = soup.title.text.split("|")[0].split("-")[0].strip()
+
+  page_text = soup.get_text(" | ")
+
+  if prix == "N/C":
+    match_p = re.search(r"€\s*([\d\.\s]{3,10})|([\d\.\s]{3,10})\s*€", page_text)
+    if match_p:
+      raw_p = match_p.group(1) or match_p.group(2)
+      cleaned_p = re.sub(r"[^\d]", "", raw_p)
+      if cleaned_p:
+        prix = cleaned_p
+
+  if km == "N/C":
+    match_km = re.search(r"([\d\.\s]{1,9})\s*km\b", page_text, re.IGNORECASE)
+    if match_km:
+      cleaned_km = re.sub(r"[^\d]", "", match_km.group(1))
+      if cleaned_km:
+        km = cleaned_km
+
+  if annee == "N/C":
+    match_an = re.search(r"\b\d{2}/((?:19|20)\d{2})\b", page_text)
+    if match_an:
+      annee = match_an.group(1)
+
+  if not titre:
+    titre = "Véhicule AutoScout (Import URL)"
+
+  return {
+      "Titre": titre,
+      "Année": annee,
+      "KM": km,
+      "Prix": prix,
+      "Ville": ville,
+      "Téléphone": "Voir sur l'annonce",
+      "Email": "",
+      "Lien": clean_url,
+      "Page": 0,
+  }
+
+
+def add_single_url_to_sheet(worksheet, url_input):
+  """Ajoute une annonce unitaire dans Google Sheets et retourne (id_fiche, is_new)."""
+  if "autoscout24" not in url_input.lower():
+    raise ValueError("Veuillez saisir une URL valide provenant d'AutoScout24.")
+
+  scraped_item = parse_single_autoscout_url(url_input)
+
+  try:
+    data = worksheet.get_all_records()
+  except Exception:
+    data = []
+
+  db_df = pd.DataFrame(data) if data else pd.DataFrame(columns=COLUMNS_SCHEMA)
+  for col in COLUMNS_SCHEMA:
+    if col not in db_df.columns:
+      db_df[col] = ""
+
+  new_key = (
+      f"{clean_text_key(scraped_item['Titre'])}_{scraped_item['Année']}_{scraped_item['KM']}"
+  )
+  clean_target_link = scraped_item["Lien"].rstrip("/")
+
+  # Vérification des doublons par Lien exact ou par Clé (Titre + Année + KM)
+  if not db_df.empty:
+    db_df["ID"] = pd.to_numeric(db_df["ID"], errors="coerce").fillna(0).astype(int)
+    for idx, row in db_df.iterrows():
+      existing_link = str(row.get("Lien", "")).strip().split("?")[0].rstrip("/")
+      existing_key = (
+          f"{clean_text_key(row.get('Titre', ''))}_"
+          f"{str(row.get('Année', '')).strip()}_"
+          f"{str(row.get('KM', '')).strip()}"
+      )
+      if (existing_link and existing_link == clean_target_link) or (
+          new_key and existing_key == new_key
+      ):
+        if scraped_item["Prix"] not in ["", "N/C"]:
+          db_df.at[idx, "Prix"] = scraped_item["Prix"]
+        db_df.at[idx, "Lien"] = scraped_item["Lien"]
+        db_df = db_df[COLUMNS_SCHEMA]
+        worksheet.clear()
+        worksheet.update(
+            [db_df.columns.values.tolist()] + db_df.fillna("").values.tolist()
+        )
+        return int(row["ID"]), False
+
+  max_id = int(db_df["ID"].max()) if not db_df.empty else 0
+  new_id = max_id + 1
+
+  new_row = {
+      "ID": new_id,
+      "Titre": scraped_item["Titre"],
+      "Année": scraped_item["Année"],
+      "KM": scraped_item["KM"],
+      "Prix": scraped_item["Prix"],
+      "Ville": scraped_item["Ville"],
+      "Téléphone": scraped_item["Téléphone"],
+      "Email": "",
+      "Lien": scraped_item["Lien"],
+      "Page": 0,
+      "Statut": "",
+      "Conseiller": "",
+      "Dernière action": "",
+      "Commentaires": "",
+  }
+
+  db_df = pd.concat([pd.DataFrame([new_row]), db_df], ignore_index=True)
+  db_df = db_df[COLUMNS_SCHEMA].sort_values(by="ID", ascending=False).reset_index(
+      drop=True
+  )
+
+  worksheet.clear()
+  worksheet.update(
+      [db_df.columns.values.tolist()] + db_df.fillna("").values.tolist()
+  )
+  return new_id, True
+
+
 def run_scraper_integrated(worksheet, max_pages=40):
   headers = {
       "User-Agent": (
@@ -95,22 +321,7 @@ def run_scraper_integrated(worksheet, max_pages=40):
   except Exception:
     data = []
 
-  columns_schema = [
-      "ID",
-      "Titre",
-      "Année",
-      "KM",
-      "Prix",
-      "Ville",
-      "Téléphone",
-      "Lien",
-      "Page",
-      "Statut",
-      "Conseiller",
-      "Dernière action",
-      "Commentaires",
-  ]
-  db_df = pd.DataFrame(data) if data else pd.DataFrame(columns=columns_schema)
+  db_df = pd.DataFrame(data) if data else pd.DataFrame(columns=COLUMNS_SCHEMA)
 
   scraped_items = []
   progres_bar = st.progress(0)
@@ -212,7 +423,7 @@ def run_scraper_integrated(worksheet, max_pages=40):
         + db_df["KM"].astype(str).str.strip()
     )
   else:
-    db_df = pd.DataFrame(columns=columns_schema + ["Key"])
+    db_df = pd.DataFrame(columns=COLUMNS_SCHEMA + ["Key"])
 
   if not scraped_df.empty:
     scraped_df["Key"] = (
@@ -251,6 +462,7 @@ def run_scraper_integrated(worksheet, max_pages=40):
             "Prix": scraped_dict["Prix"],
             "Ville": scraped_dict["Ville"],
             "Téléphone": scraped_dict["Téléphone"],
+            "Email": "",
             "Lien": scraped_dict["Lien"],
             "Page": int(scraped_dict["Page"]),
             "Statut": "",
@@ -278,18 +490,18 @@ def run_scraper_integrated(worksheet, max_pages=40):
 
     final_df = db_consolidated_df.drop(columns=["Key"], errors="ignore")
 
-    for col in columns_schema:
+    for col in COLUMNS_SCHEMA:
       if col not in final_df.columns:
         final_df[col] = ""
 
-    final_df = final_df[columns_schema]
+    final_df = final_df[COLUMNS_SCHEMA]
     final_df = final_df.sort_values(by="ID", ascending=False).reset_index(
         drop=True
     )
 
     worksheet.clear()
     worksheet.update(
-        [final_df.columns.values.tolist()] + final_df.values.tolist()
+        [final_df.columns.values.tolist()] + final_df.fillna("").values.tolist()
     )
 
   progres_bar.empty()
@@ -305,11 +517,13 @@ if worksheet is None:
   st.stop()
 
 
-# --- 1. BOUTON DE LANCEMENT DU SCRAPER ---
+# --- 1. SYNCHRONISATION & IMPORT UNITAIRE PAR URL ---
 st.markdown("---")
-col_sync1, col_sync2 = st.columns([1, 3])
+col_sync1, col_sync2 = st.columns([1.2, 2.8])
+
 with col_sync1:
-  if st.button("🔄 Lancer le Scraper (40 Pages)"):
+  st.markdown("**🔄 Synchronisation globale**")
+  if st.button("🚀 Lancer le Scraper (40 Pages)", use_container_width=True):
     with st.spinner("🚀 Scraping et fusion intelligente anti-doublons..."):
       try:
         run_scraper_integrated(worksheet, max_pages=40)
@@ -318,12 +532,49 @@ with col_sync1:
         st.rerun()
       except Exception as e:
         st.error(f"Erreur lors du scraping : {e}")
-with col_sync2:
-  st.markdown(
-      "<br>Actualise les annonces et fusionne automatiquement les doublons"
-      " (même titre, année, km).",
-      unsafe_allow_html=True,
+  st.caption(
+      "Actualise les annonces de la recherche et fusionne les doublons."
   )
+
+with col_sync2:
+  st.markdown("**➕ Importer une annonce spécifique via URL AutoScout24**")
+  with st.form(key="form_import_url", clear_on_submit=True):
+    u_col1, u_col2 = st.columns([3, 1])
+    with u_col1:
+      url_manuelle = st.text_input(
+          "URL de l'annonce",
+          placeholder="https://www.autoscout24.be/fr/offres/...",
+          label_visibility="collapsed",
+      )
+    with u_col2:
+      btn_import_url = st.form_submit_button(
+          "📥 Ajouter l'annonce", use_container_width=True
+      )
+
+    if btn_import_url:
+      if not url_manuelle.strip():
+        st.warning("Veuillez coller une URL AutoScout24 avant de valider.")
+      else:
+        with st.spinner("Extraction des infos de l'annonce..."):
+          try:
+            fiche_id, is_new = add_single_url_to_sheet(
+                worksheet, url_manuelle.strip()
+            )
+            st.cache_data.clear()
+            st.session_state.active_id = fiche_id
+            if is_new:
+              st.success(
+                  f"✅ Fiche #{fiche_id} créée et ouverte ci-dessous !"
+              )
+            else:
+              st.info(
+                  f"ℹ️ Annonce déjà présente en base : fiche #{fiche_id} mise"
+                  " à jour et ouverte !"
+              )
+            st.rerun()
+          except Exception as e:
+            st.error(f"Erreur lors de l'importation : {e}")
+
 st.markdown("---")
 
 
@@ -332,25 +583,10 @@ def load_data_from_sheet():
   try:
     data = worksheet.get_all_records()
     df_loaded = pd.DataFrame(data) if data else pd.DataFrame()
-    expected_cols = [
-        "ID",
-        "Titre",
-        "Année",
-        "KM",
-        "Prix",
-        "Ville",
-        "Téléphone",
-        "Lien",
-        "Page",
-        "Statut",
-        "Conseiller",
-        "Dernière action",
-        "Commentaires",
-    ]
-    for c in expected_cols:
+    for c in COLUMNS_SCHEMA:
       if c not in df_loaded.columns:
         df_loaded[c] = ""
-    return df_loaded
+    return df_loaded[COLUMNS_SCHEMA]
   except Exception:
     return pd.DataFrame()
 
@@ -359,8 +595,8 @@ df = load_data_from_sheet()
 
 if df.empty:
   st.warning(
-      "⚠️ La base de données est vide. Veuillez lancer le scraper via le bouton"
-      " ci-dessus."
+      "⚠️ La base de données est vide. Veuillez lancer le scraper ou importer"
+      " une annonce via URL ci-dessus."
   )
 else:
   df["Page"] = (
@@ -375,6 +611,7 @@ else:
       "Dernière action",
       "Commentaires",
       "Téléphone",
+      "Email",
       "Lien",
       "Titre",
       "Ville",
@@ -459,7 +696,7 @@ else:
 
   # Formulaire de modification de la fiche
   with st.form(key=f"form_prospect_{selected_id}"):
-    f_col1, f_col2, f_col3 = st.columns(3)
+    f_col1, f_col2, f_col3, f_col4 = st.columns(4)
 
     with f_col1:
       current_tel = str(row_data.get("Téléphone", "")).strip()
@@ -471,6 +708,14 @@ else:
       )
 
     with f_col2:
+      current_email = str(row_data.get("Email", "")).strip()
+      nouvel_email = st.text_input(
+          "📧 Adresse e-mail",
+          value=current_email,
+          placeholder="client@exemple.be",
+      )
+
+    with f_col3:
       conseillers_possibles = ["", "Ludo", "Elias", "Charliy", "Théo"]
       index_conseiller = (
           conseillers_possibles.index(conseiller_actuel)
@@ -483,7 +728,7 @@ else:
           index=index_conseiller,
       )
 
-    with f_col3:
+    with f_col4:
       statuts_possibles = [
           "",
           "Appel / répondeur",
@@ -492,6 +737,7 @@ else:
           "Message WhatsApp",
           "Refus",
           "Non francophone",
+          "Non conforme",
           "Annonce KO / Indisponible",
           "Mandat OK",
       ]
@@ -530,6 +776,9 @@ else:
       df.loc[df["ID"].astype(int) == selected_id, "Téléphone"] = str(
           nouveau_telephone
       )
+      df.loc[df["ID"].astype(int) == selected_id, "Email"] = str(
+          nouvel_email
+      ).strip()
       df.loc[df["ID"].astype(int) == selected_id, "Lien"] = str(nouveau_lien)
       df.loc[df["ID"].astype(int) == selected_id, "Conseiller"] = str(
           nouveau_conseiller
@@ -544,8 +793,9 @@ else:
           date_heure_actuelle
       )
 
+      df_save = df[COLUMNS_SCHEMA].copy()
       worksheet.clear()
-      lignes_maj = [df.columns.values.tolist()] + df.values.tolist()
+      lignes_maj = [df_save.columns.values.tolist()] + df_save.values.tolist()
       worksheet.update(lignes_maj)
       st.cache_data.clear()
 
@@ -585,10 +835,12 @@ else:
     fc3, fc4, fc5 = st.columns(3)
 
     with fc3:
-      recherche_texte = st.text_input("🔤 Mot-clé libre", "")
+      recherche_texte = st.text_input("🔤 Mot-clé libre (Titre, Email, Ville...)", "")
 
     with fc4:
-      recherche_telephone = st.text_input("📞 Recherche Téléphone", "", placeholder="Ex: 0475 ou +32...")
+      recherche_telephone = st.text_input(
+          "📞 Recherche Téléphone", "", placeholder="Ex: 0475 ou +32..."
+      )
 
     with fc5:
 
@@ -639,7 +891,6 @@ else:
 
   if recherche_telephone.strip():
     q_tel = recherche_telephone.strip()
-    # Sécurisation stricte de la colonne Téléphone en string pour éviter les erreurs ArrowInvalid
     df_filtered["Téléphone"] = df_filtered["Téléphone"].fillna("").astype(str)
     df_filtered = df_filtered[
         df_filtered["Téléphone"].str.contains(q_tel, case=False, na=False)
@@ -900,6 +1151,10 @@ else:
           [
               Paragraph("Téléphone / WhatsApp :", body_bold),
               Paragraph(f"{row['Téléphone'] or '-'}", body_normal),
+          ],
+          [
+              Paragraph("Adresse e-mail :", body_bold),
+              Paragraph(f"{row.get('Email', '') or '-'}", body_normal),
           ],
           [
               Paragraph("Dernière action :", body_bold),
