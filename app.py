@@ -25,7 +25,7 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="AutoScout Tracker", page_icon="🚗", layout="wide"
+    page_title="Tracker Vendeurs Belges", page_icon="🚗", layout="wide"
 )
 
 SHEET_ID = "1uMm1bqAnVb7Qro8biw7xX6NT4QdURD5ILOQy3CwGy_4"
@@ -82,10 +82,10 @@ def get_google_sheet():
     return None
 
 
-st.title("🚗 AutoScout Tracker - Particuliers")
+st.title("🚗 Tracker Vendeurs Belges - Particuliers")
 st.markdown(
-    "**Zone :** Frontière Belge (20 km autour de Roncq) | **Filtre :**"
-    " Particuliers, $\ge$ 2005, $\le$ 200k km"
+    "**Sources :** AutoScout24 (Scraping auto) & 2ememain.be (Import URL) |"
+    " **Zone :** Frontière Belge (Roncq)"
 )
 
 BASE_URL = "https://www.autoscout24.be/fr/lst?fregfrom=2005&custtype=P&cy=B&damaged_listing=exclude&desc=1&kmto=200000&pe_category=1%2C2%2C3&powertype=kw&sort=age&ustate=N%2CU&zipr=20&atype=C&zip=59223&lat=50.7536&lon=3.12028"
@@ -111,7 +111,8 @@ def parse_single_autoscout_url(url):
   response = requests.get(clean_url, headers=headers, timeout=15)
   if response.status_code != 200:
     raise ValueError(
-        f"Impossible d'accéder à l'annonce (Code HTTP {response.status_code})."
+        f"Impossible d'accéder à l'annonce AutoScout24 (Code HTTP"
+        f" {response.status_code})."
     )
 
   soup = BeautifulSoup(response.text, "html.parser")
@@ -120,9 +121,8 @@ def parse_single_autoscout_url(url):
   annee = "N/C"
   km = "N/C"
   prix = "N/C"
-  ville = "Belgique (Import manuel)"
+  ville = "Belgique (AutoScout24)"
 
-  # 1. Extraction prioritaire via les blocs structurés JSON-LD d'AutoScout24
   for script in soup.find_all("script", type="application/ld+json"):
     try:
       raw_json = script.string
@@ -138,7 +138,6 @@ def parse_single_autoscout_url(url):
           if item.get("name"):
             titre = str(item["name"]).strip()
 
-          # Prix
           offers = item.get("offers", {})
           if isinstance(offers, list) and offers:
             offers = offers[0]
@@ -147,7 +146,6 @@ def parse_single_autoscout_url(url):
             if p_clean:
               prix = p_clean
 
-          # Kilométrage
           mileage = item.get("mileageFromOdometer", {})
           if isinstance(mileage, dict) and mileage.get("value"):
             km_clean = re.sub(r"[^\d]", "", str(mileage["value"]))
@@ -158,7 +156,6 @@ def parse_single_autoscout_url(url):
             if km_clean:
               km = km_clean
 
-          # Année
           reg_date = (
               item.get("dateVehicleFirstRegistered")
               or item.get("vehicleModelDate")
@@ -169,7 +166,6 @@ def parse_single_autoscout_url(url):
             if match_y:
               annee = match_y.group(0)
 
-          # Ville du vendeur
           seller = (
               offers.get("seller", {}) if isinstance(offers, dict) else {}
           )
@@ -184,7 +180,6 @@ def parse_single_autoscout_url(url):
     except Exception:
       continue
 
-  # 2. Fallback HTML si certains champs manquent dans le JSON-LD
   if not titre:
     h1 = soup.find("h1")
     if h1:
@@ -230,12 +225,165 @@ def parse_single_autoscout_url(url):
   }
 
 
-def add_single_url_to_sheet(worksheet, url_input):
-  """Ajoute une annonce unitaire dans Google Sheets et retourne (id_fiche, is_new)."""
-  if "autoscout24" not in url_input.lower():
-    raise ValueError("Veuillez saisir une URL valide provenant d'AutoScout24.")
+def parse_single_2ememain_url(url):
+  """Scrape une page d'annonce unitaire sur 2ememain.be / 2dehands.be (sans données vendeur)."""
+  headers = {
+      "User-Agent": (
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,"
+          " like Gecko) Chrome/124.0.0.0 Safari/537.36"
+      ),
+      "Accept": (
+          "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+      ),
+      "Accept-Language": "fr-BE,fr;q=0.9,nl-BE;q=0.8,nl;q=0.7",
+      "Referer": "https://www.2ememain.be/",
+  }
+  clean_url = url.strip().split("?")[0]
+  response = requests.get(clean_url, headers=headers, timeout=15)
 
-  scraped_item = parse_single_autoscout_url(url_input)
+  if response.status_code in [403, 429]:
+    raise ValueError(
+        f"2ememain a bloqué l'accès automatique (Code HTTP {response.status_code})."
+        " Réessayez dans quelques instants."
+    )
+  if response.status_code != 200:
+    raise ValueError(
+        f"Impossible d'accéder à l'annonce 2ememain (Code HTTP"
+        f" {response.status_code})."
+    )
+
+  soup = BeautifulSoup(response.text, "html.parser")
+
+  titre = ""
+  annee = "N/C"
+  km = "N/C"
+  prix = "N/C"
+  ville = "Belgique (2ememain)"
+
+  # 1. Extraction via JSON-LD si présent
+  for script in soup.find_all("script", type="application/ld+json"):
+    try:
+      raw_json = script.string
+      if not raw_json:
+        continue
+      ld_data = json.loads(raw_json)
+      items = ld_data if isinstance(ld_data, list) else [ld_data]
+      for item in items:
+        if not isinstance(item, dict):
+          continue
+        item_type = str(item.get("@type", ""))
+        if any(t in item_type for t in ["Car", "Vehicle", "Product"]):
+          if item.get("name"):
+            titre = str(item["name"]).strip()
+          offers = item.get("offers", {})
+          if isinstance(offers, list) and offers:
+            offers = offers[0]
+          if isinstance(offers, dict) and offers.get("price"):
+            p_clean = re.sub(r"[^\d]", "", str(offers["price"]))
+            if p_clean:
+              prix = p_clean
+          mileage = item.get("mileageFromOdometer", {})
+          if isinstance(mileage, dict) and mileage.get("value"):
+            km_clean = re.sub(r"[^\d]", "", str(mileage["value"]))
+            if km_clean:
+              km = km_clean
+          reg_date = (
+              item.get("dateVehicleFirstRegistered")
+              or item.get("vehicleModelDate")
+              or item.get("productionDate")
+          )
+          if reg_date:
+            match_y = re.search(r"(19|20)\d{2}", str(reg_date))
+            if match_y:
+              annee = match_y.group(0)
+    except Exception:
+      continue
+
+  # 2. Extraction HTML spécifique à la structure 2ememain.be
+  if not titre:
+    h1 = soup.find("h1")
+    if h1:
+      titre = " ".join(h1.get_text(" ", strip=True).split())
+    elif soup.title:
+      titre = soup.title.text.split("-")[0].strip()
+
+  page_text = soup.get_text(" | ")
+
+  # Prix (€ 12.950 ou 12.950 €)
+  if prix == "N/C":
+    match_p = re.search(r"€\s*([\d\.\s]{3,10})|([\d\.\s]{3,10})\s*€", page_text)
+    if match_p:
+      raw_p = match_p.group(1) or match_p.group(2)
+      cleaned_p = re.sub(r"[^\d]", "", raw_p)
+      if cleaned_p:
+        prix = cleaned_p
+
+  # Année de fabrication / Bouwjaar
+  if annee == "N/C":
+    match_an = re.search(
+        r"(?:Année de fabrication|Bouwjaar|Année)\s*\|\s*((?:19|20)\d{2})",
+        page_text,
+        re.IGNORECASE,
+    )
+    if match_an:
+      annee = match_an.group(1)
+    else:
+      # Fallback via slug URL (ex: audi-q3-s-line-2017)
+      match_slug = re.search(r"-(20\d{2})(?:/|$)", clean_url)
+      if match_slug:
+        annee = match_slug.group(1)
+
+  # Kilométrage / Kilometerstand (ex: 143.000 km)
+  if km == "N/C":
+    match_km = re.search(
+        r"(?:Kilométrage|Kilometerstand)\s*\|\s*([\d\.\s]{1,9})\s*km",
+        page_text,
+        re.IGNORECASE,
+    )
+    if not match_km:
+      match_km = re.search(r"\b([\d\.]{4,9})\s*km\b", page_text, re.IGNORECASE)
+    if match_km:
+      cleaned_km = re.sub(r"[^\d]", "", match_km.group(1))
+      if cleaned_km:
+        km = cleaned_km
+
+  # Ville (ex: Courtrai · 9 km ou Kortrijk)
+  match_ville = re.search(
+      r"\|\s*([A-ZÀ-Ÿa-zà-ÿ\-\s]{2,30})\s*·\s*\d+\s*km", page_text
+  )
+  if match_ville:
+    ville_candidate = match_ville.group(1).strip()
+    if ville_candidate:
+      ville = f"{ville_candidate} (2ememain)"
+
+  if not titre:
+    titre = "Véhicule 2ememain (Import URL)"
+
+  return {
+      "Titre": titre,
+      "Année": annee,
+      "KM": km,
+      "Prix": prix,
+      "Ville": ville,
+      "Téléphone": "Voir sur l'annonce",
+      "Email": "",
+      "Lien": clean_url,
+      "Page": 0,
+  }
+
+
+def add_single_url_to_sheet(worksheet, url_input):
+  """Détecte la source (AutoScout24 ou 2ememain), extrait l'annonce et l'ajoute dans Google Sheets."""
+  url_lower = url_input.lower()
+  if "autoscout24" in url_lower:
+    scraped_item = parse_single_autoscout_url(url_input)
+  elif "2ememain.be" in url_lower or "2dehands.be" in url_lower:
+    scraped_item = parse_single_2ememain_url(url_input)
+  else:
+    raise ValueError(
+        "URL non reconnue. Veuillez coller un lien provenant d'AutoScout24 ou"
+        " de 2ememain.be."
+    )
 
   try:
     data = worksheet.get_all_records()
@@ -254,7 +402,9 @@ def add_single_url_to_sheet(worksheet, url_input):
 
   # Vérification des doublons par Lien exact ou par Clé (Titre + Année + KM)
   if not db_df.empty:
-    db_df["ID"] = pd.to_numeric(db_df["ID"], errors="coerce").fillna(0).astype(int)
+    db_df["ID"] = (
+        pd.to_numeric(db_df["ID"], errors="coerce").fillna(0).astype(int)
+    )
     for idx, row in db_df.iterrows():
       existing_link = str(row.get("Lien", "")).strip().split("?")[0].rstrip("/")
       existing_key = (
@@ -296,8 +446,10 @@ def add_single_url_to_sheet(worksheet, url_input):
   }
 
   db_df = pd.concat([pd.DataFrame([new_row]), db_df], ignore_index=True)
-  db_df = db_df[COLUMNS_SCHEMA].sort_values(by="ID", ascending=False).reset_index(
-      drop=True
+  db_df = (
+      db_df[COLUMNS_SCHEMA]
+      .sort_values(by="ID", ascending=False)
+      .reset_index(drop=True)
   )
 
   worksheet.clear()
@@ -328,7 +480,7 @@ def run_scraper_integrated(worksheet, max_pages=40):
   status_text = st.empty()
 
   for page in range(1, max_pages + 1):
-    status_text.text(f"Scraping de la page {page} sur {max_pages}...")
+    status_text.text(f"Scraping AutoScout24 - Page {page} sur {max_pages}...")
     progres_bar.progress(page / max_pages)
     page_url = f"{BASE_URL}&page={page}"
     try:
@@ -522,7 +674,7 @@ st.markdown("---")
 col_sync1, col_sync2 = st.columns([1.2, 2.8])
 
 with col_sync1:
-  st.markdown("**🔄 Synchronisation globale**")
+  st.markdown("**🔄 Synchronisation AutoScout24**")
   if st.button("🚀 Lancer le Scraper (40 Pages)", use_container_width=True):
     with st.spinner("🚀 Scraping et fusion intelligente anti-doublons..."):
       try:
@@ -533,17 +685,17 @@ with col_sync1:
       except Exception as e:
         st.error(f"Erreur lors du scraping : {e}")
   st.caption(
-      "Actualise les annonces de la recherche et fusionne les doublons."
+      "Actualise les annonces AutoScout24 de la recherche et fusionne les doublons."
   )
 
 with col_sync2:
-  st.markdown("**➕ Importer une annonce spécifique via URL AutoScout24**")
+  st.markdown("**➕ Importer une annonce manuellement (AutoScout24 ou 2ememain.be)**")
   with st.form(key="form_import_url", clear_on_submit=True):
     u_col1, u_col2 = st.columns([3, 1])
     with u_col1:
       url_manuelle = st.text_input(
           "URL de l'annonce",
-          placeholder="https://www.autoscout24.be/fr/offres/...",
+          placeholder="https://www.2ememain.be/v/autos/... ou https://www.autoscout24.be/fr/offres/...",
           label_visibility="collapsed",
       )
     with u_col2:
@@ -553,9 +705,9 @@ with col_sync2:
 
     if btn_import_url:
       if not url_manuelle.strip():
-        st.warning("Veuillez coller une URL AutoScout24 avant de valider.")
+        st.warning("Veuillez coller une URL valide avant de valider.")
       else:
-        with st.spinner("Extraction des infos de l'annonce..."):
+        with st.spinner("Extraction des infos du véhicule..."):
           try:
             fiche_id, is_new = add_single_url_to_sheet(
                 worksheet, url_manuelle.strip()
@@ -672,9 +824,12 @@ else:
     has_link = raw_link.startswith("http://") or raw_link.startswith("https://")
 
     if has_link:
-      st.link_button(
-          "🔗 Ouvrir l'annonce sur AutoScout24", raw_link, use_container_width=True
+      btn_label = (
+          "🔗 Ouvrir l'annonce sur 2ememain.be"
+          if ("2ememain.be" in raw_link.lower() or "2dehands.be" in raw_link.lower())
+          else "🔗 Ouvrir l'annonce sur AutoScout24"
       )
+      st.link_button(btn_label, raw_link, use_container_width=True)
     else:
       raw_title = str(row_data["Titre"])
       clean_query_text = re.sub(r"[^a-zA-Z0-9\s]", "", raw_title)
@@ -835,7 +990,9 @@ else:
     fc3, fc4, fc5 = st.columns(3)
 
     with fc3:
-      recherche_texte = st.text_input("🔤 Mot-clé libre (Titre, Email, Ville...)", "")
+      recherche_texte = st.text_input(
+          "🔤 Mot-clé libre (Titre, Email, Ville, 2ememain...)", ""
+      )
 
     with fc4:
       recherche_telephone = st.text_input(
