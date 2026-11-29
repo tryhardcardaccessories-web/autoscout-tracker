@@ -40,6 +40,7 @@ COLUMNS_SCHEMA = [
     "Téléphone",
     "Email",
     "Lien",
+    "Vignette",
     "Page",
     "Statut",
     "Conseiller",
@@ -84,8 +85,8 @@ def get_google_sheet():
 
 st.title("🚗 Tracker Vendeurs Belges - Particuliers")
 st.markdown(
-    "**Sources :** AutoScout24 (Scraping auto) & 2ememain.be (Import URL) |"
-    " **Zone :** Frontière Belge (Roncq)"
+    "**Sources :** AutoScout24 (Scraping auto + URL) & 2ememain.be (Import"
+    " URL) | **Zone :** Frontière Belge (Roncq)"
 )
 
 BASE_URL = "https://www.autoscout24.be/fr/lst?fregfrom=2005&custtype=P&cy=B&damaged_listing=exclude&desc=1&kmto=200000&pe_category=1%2C2%2C3&powertype=kw&sort=age&ustate=N%2CU&zipr=20&atype=C&zip=59223&lat=50.7536&lon=3.12028"
@@ -98,8 +99,41 @@ def clean_text_key(text):
   return re.sub(r"[^a-z0-9]", "", str(text).lower())
 
 
+def extract_thumbnail_from_soup(soup):
+  """Extrait l'URL de la vignette principale depuis og:image ou JSON-LD."""
+  og_img = soup.find("meta", property="og:image")
+  if og_img and og_img.get("content"):
+    img_url = str(og_img["content"]).strip()
+    if img_url.startswith("http"):
+      return img_url
+
+  for script in soup.find_all("script", type="application/ld+json"):
+    try:
+      raw_json = script.string
+      if not raw_json:
+        continue
+      ld_data = json.loads(raw_json)
+      items = ld_data if isinstance(ld_data, list) else [ld_data]
+      for item in items:
+        if not isinstance(item, dict):
+          continue
+        img_field = item.get("image")
+        if isinstance(img_field, str) and img_field.startswith("http"):
+          return img_field
+        if isinstance(img_field, list) and img_field:
+          first_img = img_field[0]
+          if isinstance(first_img, str) and first_img.startswith("http"):
+            return first_img
+          if isinstance(first_img, dict) and str(first_img.get("url", "")).startswith("http"):
+            return str(first_img["url"])
+    except Exception:
+      continue
+
+  return ""
+
+
 def parse_single_autoscout_url(url):
-  """Scrape une page d'annonce AutoScout24 unitaire via JSON-LD et fallback HTML."""
+  """Scrape une page d'annonce AutoScout24 unitaire via JSON-LD, HTML et vignette."""
   headers = {
       "User-Agent": (
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,"
@@ -122,6 +156,7 @@ def parse_single_autoscout_url(url):
   km = "N/C"
   prix = "N/C"
   ville = "Belgique (AutoScout24)"
+  vignette = extract_thumbnail_from_soup(soup)
 
   for script in soup.find_all("script", type="application/ld+json"):
     try:
@@ -221,6 +256,7 @@ def parse_single_autoscout_url(url):
       "Téléphone": "Voir sur l'annonce",
       "Email": "",
       "Lien": clean_url,
+      "Vignette": vignette,
       "Page": 0,
   }
 
@@ -259,8 +295,8 @@ def parse_single_2ememain_url(url):
   km = "N/C"
   prix = "N/C"
   ville = "Belgique (2ememain)"
+  vignette = extract_thumbnail_from_soup(soup)
 
-  # 1. Extraction via JSON-LD si présent
   for script in soup.find_all("script", type="application/ld+json"):
     try:
       raw_json = script.string
@@ -299,7 +335,6 @@ def parse_single_2ememain_url(url):
     except Exception:
       continue
 
-  # 2. Extraction HTML spécifique à la structure 2ememain.be
   if not titre:
     h1 = soup.find("h1")
     if h1:
@@ -309,7 +344,6 @@ def parse_single_2ememain_url(url):
 
   page_text = soup.get_text(" | ")
 
-  # Prix (€ 12.950 ou 12.950 €)
   if prix == "N/C":
     match_p = re.search(r"€\s*([\d\.\s]{3,10})|([\d\.\s]{3,10})\s*€", page_text)
     if match_p:
@@ -318,7 +352,6 @@ def parse_single_2ememain_url(url):
       if cleaned_p:
         prix = cleaned_p
 
-  # Année de fabrication / Bouwjaar
   if annee == "N/C":
     match_an = re.search(
         r"(?:Année de fabrication|Bouwjaar|Année)\s*\|\s*((?:19|20)\d{2})",
@@ -328,12 +361,10 @@ def parse_single_2ememain_url(url):
     if match_an:
       annee = match_an.group(1)
     else:
-      # Fallback via slug URL (ex: audi-q3-s-line-2017)
       match_slug = re.search(r"-(20\d{2})(?:/|$)", clean_url)
       if match_slug:
         annee = match_slug.group(1)
 
-  # Kilométrage / Kilometerstand (ex: 143.000 km)
   if km == "N/C":
     match_km = re.search(
         r"(?:Kilométrage|Kilometerstand)\s*\|\s*([\d\.\s]{1,9})\s*km",
@@ -347,7 +378,6 @@ def parse_single_2ememain_url(url):
       if cleaned_km:
         km = cleaned_km
 
-  # Ville (ex: Courtrai · 9 km ou Kortrijk)
   match_ville = re.search(
       r"\|\s*([A-ZÀ-Ÿa-zà-ÿ\-\s]{2,30})\s*·\s*\d+\s*km", page_text
   )
@@ -368,6 +398,7 @@ def parse_single_2ememain_url(url):
       "Téléphone": "Voir sur l'annonce",
       "Email": "",
       "Lien": clean_url,
+      "Vignette": vignette,
       "Page": 0,
   }
 
@@ -400,7 +431,6 @@ def add_single_url_to_sheet(worksheet, url_input):
   )
   clean_target_link = scraped_item["Lien"].rstrip("/")
 
-  # Vérification des doublons par Lien exact ou par Clé (Titre + Année + KM)
   if not db_df.empty:
     db_df["ID"] = (
         pd.to_numeric(db_df["ID"], errors="coerce").fillna(0).astype(int)
@@ -418,6 +448,8 @@ def add_single_url_to_sheet(worksheet, url_input):
         if scraped_item["Prix"] not in ["", "N/C"]:
           db_df.at[idx, "Prix"] = scraped_item["Prix"]
         db_df.at[idx, "Lien"] = scraped_item["Lien"]
+        if scraped_item.get("Vignette"):
+          db_df.at[idx, "Vignette"] = scraped_item["Vignette"]
         db_df = db_df[COLUMNS_SCHEMA]
         worksheet.clear()
         worksheet.update(
@@ -438,6 +470,7 @@ def add_single_url_to_sheet(worksheet, url_input):
       "Téléphone": scraped_item["Téléphone"],
       "Email": "",
       "Lien": scraped_item["Lien"],
+      "Vignette": scraped_item.get("Vignette", ""),
       "Page": 0,
       "Statut": "",
       "Conseiller": "",
@@ -457,6 +490,118 @@ def add_single_url_to_sheet(worksheet, url_input):
       [db_df.columns.values.tolist()] + db_df.fillna("").values.tolist()
   )
   return new_id, True
+
+
+def merge_selected_leads(worksheet, full_df, selected_ids):
+  """Fusionne manuellement plusieurs fiches en conservant la plus récente pour les données véhicule."""
+  if len(selected_ids) < 2:
+    raise ValueError("Sélectionnez au moins 2 fiches à fusionner.")
+
+  df_work = full_df.copy()
+  df_work["ID_Int"] = (
+      pd.to_numeric(df_work["ID"], errors="coerce").fillna(0).astype(int)
+  )
+
+  subset = df_work[df_work["ID_Int"].isin(selected_ids)].copy()
+  if len(subset) < 2:
+    raise ValueError("Impossible de retrouver les fiches sélectionnées.")
+
+  # La fiche la plus récente est celle avec l'ID le plus élevé
+  subset_sorted = subset.sort_values(by="ID_Int", ascending=False)
+  primary = subset_sorted.iloc[0].to_dict()
+  others = subset_sorted.iloc[1:]
+
+  # Cumul des commentaires sans doublons
+  comments_list = []
+  for _, r in subset_sorted.iterrows():
+    c_txt = str(r.get("Commentaires", "")).strip()
+    if c_txt and c_txt not in comments_list:
+      comments_list.append(c_txt)
+  merged_comment = "\n---\n".join(comments_list)
+
+  # Conservation du conseiller (priorité à la fiche la plus récente, sinon les autres)
+  conseiller_final = str(primary.get("Conseiller", "")).strip()
+  if not conseiller_final:
+    for _, r in others.iterrows():
+      c_val = str(r.get("Conseiller", "")).strip()
+      if c_val:
+        conseiller_final = c_val
+        break
+
+  # Conservation du statut (priorité à la fiche la plus récente, sinon les autres)
+  statut_final = str(primary.get("Statut", "")).strip()
+  if not statut_final:
+    for _, r in others.iterrows():
+      s_val = str(r.get("Statut", "")).strip()
+      if s_val:
+        statut_final = s_val
+        break
+
+  # Complétion Téléphone et Email si manquants sur la fiche la plus récente
+  tel_final = str(primary.get("Téléphone", "")).strip()
+  if tel_final in ["", "+32", "+32 ", "Voir sur l'annonce"]:
+    for _, r in others.iterrows():
+      t_val = str(r.get("Téléphone", "")).strip()
+      if t_val and t_val not in ["", "+32", "+32 ", "Voir sur l'annonce"]:
+        tel_final = t_val
+        break
+
+  email_final = str(primary.get("Email", "")).strip()
+  if not email_final:
+    for _, r in others.iterrows():
+      e_val = str(r.get("Email", "")).strip()
+      if e_val:
+        email_final = e_val
+        break
+
+  vignette_final = str(primary.get("Vignette", "")).strip()
+  if not vignette_final:
+    for _, r in others.iterrows():
+      v_val = str(r.get("Vignette", "")).strip()
+      if v_val:
+        vignette_final = v_val
+        break
+
+  date_heure_actuelle = datetime.now(ZoneInfo("Europe/Paris")).strftime(
+      "%d/%m/%Y à %H:%M"
+  )
+  fusion_note = (
+      f"Fusion manuelle le {date_heure_actuelle} avec fiche(s)"
+      f" #{', #'.join(str(x) for x in others['ID_Int'].tolist())}."
+  )
+  if merged_comment:
+    merged_comment = f"{merged_comment}\n[{fusion_note}]"
+  else:
+    merged_comment = f"[{fusion_note}]"
+
+  # Mise à jour de la fiche principale (la plus récente)
+  target_id = int(primary["ID_Int"])
+  mask_target = df_work["ID_Int"] == target_id
+  df_work.loc[mask_target, "Conseiller"] = conseiller_final
+  df_work.loc[mask_target, "Statut"] = statut_final
+  df_work.loc[mask_target, "Téléphone"] = tel_final
+  df_work.loc[mask_target, "Email"] = email_final
+  df_work.loc[mask_target, "Vignette"] = vignette_final
+  df_work.loc[mask_target, "Commentaires"] = merged_comment
+  df_work.loc[mask_target, "Dernière action"] = date_heure_actuelle
+
+  # Suppression des fiches doublons fusionnées
+  ids_to_remove = [int(x) for x in others["ID_Int"].tolist()]
+  df_final = df_work[~df_work["ID_Int"].isin(ids_to_remove)].copy()
+
+  for col in COLUMNS_SCHEMA:
+    if col not in df_final.columns:
+      df_final[col] = ""
+
+  df_final = df_final[COLUMNS_SCHEMA].sort_values(
+      by="ID", ascending=False
+  ).reset_index(drop=True)
+
+  worksheet.clear()
+  worksheet.update(
+      [df_final.columns.values.tolist()] + df_final.fillna("").values.tolist()
+  )
+  return target_id, ids_to_remove
 
 
 def run_scraper_integrated(worksheet, max_pages=40):
@@ -515,6 +660,11 @@ def run_scraper_integrated(worksheet, max_pages=40):
           elif not lien.startswith("http"):
             lien = f"https://www.autoscout24.be/{lien}"
 
+        vignette_art = ""
+        img_elem = article.find("img", src=True)
+        if img_elem and str(img_elem["src"]).startswith("http"):
+          vignette_art = str(img_elem["src"]).strip()
+
         full_text = article.get_text(separator=" | ")
         prix = "N/C"
         for part in full_text.split("|"):
@@ -558,6 +708,7 @@ def run_scraper_integrated(worksheet, max_pages=40):
               "Ville": "Belgique (Zone frontalière)",
               "Téléphone": "Voir sur l'annonce",
               "Lien": lien,
+              "Vignette": vignette_art,
               "Page": page,
           })
     except Exception:
@@ -605,6 +756,8 @@ def run_scraper_integrated(worksheet, max_pages=40):
           existing["Prix"] = scraped_dict["Prix"]
         if str(scraped_dict.get("Lien", "")).startswith("http"):
           existing["Lien"] = scraped_dict["Lien"]
+        if str(scraped_dict.get("Vignette", "")).startswith("http"):
+          existing["Vignette"] = scraped_dict["Vignette"]
       else:
         consolidated_rows[key] = {
             "ID": 0,
@@ -616,6 +769,7 @@ def run_scraper_integrated(worksheet, max_pages=40):
             "Téléphone": scraped_dict["Téléphone"],
             "Email": "",
             "Lien": scraped_dict["Lien"],
+            "Vignette": scraped_dict.get("Vignette", ""),
             "Page": int(scraped_dict["Page"]),
             "Statut": "",
             "Conseiller": "",
@@ -685,17 +839,23 @@ with col_sync1:
       except Exception as e:
         st.error(f"Erreur lors du scraping : {e}")
   st.caption(
-      "Actualise les annonces AutoScout24 de la recherche et fusionne les doublons."
+      "Actualise les annonces AutoScout24 de la recherche et fusionne les"
+      " doublons."
   )
 
 with col_sync2:
-  st.markdown("**➕ Importer une annonce manuellement (AutoScout24 ou 2ememain.be)**")
+  st.markdown(
+      "**➕ Importer une annonce manuellement (AutoScout24 ou 2ememain.be)**"
+  )
   with st.form(key="form_import_url", clear_on_submit=True):
     u_col1, u_col2 = st.columns([3, 1])
     with u_col1:
       url_manuelle = st.text_input(
           "URL de l'annonce",
-          placeholder="https://www.2ememain.be/v/autos/... ou https://www.autoscout24.be/fr/offres/...",
+          placeholder=(
+              "https://www.2ememain.be/v/autos/... ou"
+              " https://www.autoscout24.be/fr/offres/..."
+          ),
           label_visibility="collapsed",
       )
     with u_col2:
@@ -707,7 +867,7 @@ with col_sync2:
       if not url_manuelle.strip():
         st.warning("Veuillez coller une URL valide avant de valider.")
       else:
-        with st.spinner("Extraction des infos du véhicule..."):
+        with st.spinner("Extraction des infos et de la vignette..."):
           try:
             fiche_id, is_new = add_single_url_to_sheet(
                 worksheet, url_manuelle.strip()
@@ -715,9 +875,7 @@ with col_sync2:
             st.cache_data.clear()
             st.session_state.active_id = fiche_id
             if is_new:
-              st.success(
-                  f"✅ Fiche #{fiche_id} créée et ouverte ci-dessous !"
-              )
+              st.success(f"✅ Fiche #{fiche_id} créée et ouverte ci-dessous !")
             else:
               st.info(
                   f"ℹ️ Annonce déjà présente en base : fiche #{fiche_id} mise"
@@ -765,6 +923,7 @@ else:
       "Téléphone",
       "Email",
       "Lien",
+      "Vignette",
       "Titre",
       "Ville",
   ]:
@@ -796,13 +955,31 @@ else:
       "Sélectionner une fiche à consulter / modifier (par ID)",
       all_ids_int,
       index=all_ids_int.index(st.session_state.active_id),
-      format_func=lambda x: f"ID #{x} - {df[df['ID'].astype(int) == x]['Titre'].values[0]} ({df[df['ID'].astype(int) == x]['Prix'].values[0]} €)",
+      format_func=lambda x: (
+          f"ID #{x} - {df[df['ID'].astype(int) == x]['Titre'].values[0]}"
+          f" ({df[df['ID'].astype(int) == x]['Prix'].values[0]} €)"
+      ),
   )
   st.session_state.active_id = selected_id
 
   row_data = df[df["ID"].astype(int) == selected_id].iloc[0]
 
-  col_info1, col_info2 = st.columns([2, 1])
+  col_img, col_info1, col_info2 = st.columns([1, 2, 1.2])
+
+  with col_img:
+    vignette_url = str(row_data.get("Vignette", "")).strip()
+    if vignette_url.startswith("http"):
+      try:
+        st.image(
+            vignette_url,
+            caption=f"Fiche #{selected_id}",
+            use_container_width=True,
+        )
+      except Exception:
+        st.caption("🖼️ Aperçu indisponible")
+    else:
+      st.caption("🖼️ Aucune vignette")
+
   with col_info1:
     st.markdown(f"**Véhicule :** {row_data['Titre']} ({row_data['Année']})")
     st.markdown(f"**Prix :** {row_data['Prix']} € | **KM :** {row_data['KM']} km")
@@ -826,7 +1003,10 @@ else:
     if has_link:
       btn_label = (
           "🔗 Ouvrir l'annonce sur 2ememain.be"
-          if ("2ememain.be" in raw_link.lower() or "2dehands.be" in raw_link.lower())
+          if (
+              "2ememain.be" in raw_link.lower()
+              or "2dehands.be" in raw_link.lower()
+          )
           else "🔗 Ouvrir l'annonce sur AutoScout24"
       )
       st.link_button(btn_label, raw_link, use_container_width=True)
@@ -906,9 +1086,17 @@ else:
           "Statut de l'appel", statuts_possibles, index=index_statut
       )
 
-    nouveau_lien = st.text_input(
-        "🔗 Lien direct vers l'annonce (modifiable)", value=raw_link
-    )
+    l_col1, l_col2 = st.columns(2)
+    with l_col1:
+      nouveau_lien = st.text_input(
+          "🔗 Lien direct vers l'annonce (modifiable)", value=raw_link
+      )
+    with l_col2:
+      nouvelle_vignette = st.text_input(
+          "🖼️ URL de la vignette photo (modifiable)",
+          value=vignette_url,
+          placeholder="https://...",
+      )
 
     current_comment = (
         str(row_data["Commentaires"])
@@ -935,6 +1123,9 @@ else:
           nouvel_email
       ).strip()
       df.loc[df["ID"].astype(int) == selected_id, "Lien"] = str(nouveau_lien)
+      df.loc[df["ID"].astype(int) == selected_id, "Vignette"] = str(
+          nouvelle_vignette
+      ).strip()
       df.loc[df["ID"].astype(int) == selected_id, "Conseiller"] = str(
           nouveau_conseiller
       )
@@ -1070,6 +1261,50 @@ else:
       f"📋 Liste filtrée des annonces ({len(df_filtered)} résultats trouvés)"
   )
 
+  # --- FUSION MANUELLE DES ANNONCES SIMILAIRES ---
+  with st.expander(
+      "🔀 Fusion manuelle des annonces similaires (cocher les fiches puis"
+      " fusionner)",
+      expanded=False,
+  ):
+    st.caption(
+        "Sélectionnez plusieurs fiches correspondant au même véhicule : la"
+        " fiche la plus récente (ID le plus élevé) conserve son prix, son"
+        " kilométrage, son lien et sa vignette, tandis que le conseiller,"
+        " le statut et les commentaires sont cumulés."
+    )
+    options_fusion = {
+        int(r["ID"]): (
+            f"#{int(r['ID'])} | {r['Titre']} ({r['Année']}) - {r['KM']} km -"
+            f" {r['Prix']} €"
+            + (f" [{r['Conseiller']}]" if str(r["Conseiller"]).strip() else "")
+        )
+        for _, r in df_filtered.iterrows()
+    }
+    ids_selectionnes_fusion = st.multiselect(
+        "Fiches à fusionner",
+        options=list(options_fusion.keys()),
+        format_func=lambda x: options_fusion.get(x, str(x)),
+    )
+    if st.button(
+        "🔀 Fusionner les fiches sélectionnées",
+        disabled=len(ids_selectionnes_fusion) < 2,
+    ):
+      with st.spinner("Fusion des fiches et mise à jour de Google Sheets..."):
+        try:
+          kept_id, removed_ids = merge_selected_leads(
+              worksheet, df, ids_selectionnes_fusion
+          )
+          st.cache_data.clear()
+          st.session_state.active_id = kept_id
+          st.success(
+              f"✅ Fiche #{kept_id} mise à jour et consolidée (fiche(s)"
+              f" #{', #'.join(str(i) for i in removed_ids)} fusionnée(s))."
+          )
+          st.rerun()
+        except Exception as e:
+          st.error(f"Erreur lors de la fusion : {e}")
+
   items_par_page = 15
   total_lignes = len(df_filtered)
   total_pages = max(1, (total_lignes + items_par_page - 1) // items_par_page)
@@ -1136,7 +1371,8 @@ else:
       with c_id:
         st.markdown(f"**#{vid}**")
       with c_titre:
-        st.markdown(f"🚗 {row['Titre']}")
+        badge_img = " 🖼️" if str(row.get("Vignette", "")).strip() else ""
+        st.markdown(f"🚗 {row['Titre']}{badge_img}")
       with c_annee:
         st.markdown(f"{row['Année']}")
       with c_km:
