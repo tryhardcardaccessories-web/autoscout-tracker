@@ -107,6 +107,32 @@ def parse_int_safe(val):
   return int(digits) if digits else None
 
 
+def build_external_ad_url(row_like):
+  """Construit l'URL d'ouverture externe (lien direct ou recherche AutoScout24)."""
+  raw_link = str(row_like.get("Lien", "")).strip()
+  if raw_link.startswith("/"):
+    raw_link = f"https://www.autoscout24.be{raw_link}"
+  if raw_link.startswith("http://") or raw_link.startswith("https://"):
+    return raw_link
+
+  raw_title = str(row_like.get("Titre", ""))
+  clean_query_text = re.sub(r"[^a-zA-Z0-9\s]", "", raw_title)
+  words = clean_query_text.split()
+  model_query = " ".join(words[:2]) if len(words) >= 2 else clean_query_text
+  safe_query = urllib.parse.quote(model_query)
+
+  try:
+    target_page = max(1, int(row_like.get("Page", 1) or 1))
+  except Exception:
+    target_page = 1
+
+  return (
+      f"https://www.autoscout24.be/fr/lst?q={safe_query}&page={target_page}"
+      "&fregfrom=2005&custtype=P&cy=B&damaged_listing=exclude&desc=1&kmto=200000"
+      "&pe_category=1%2C2%2C3&powertype=kw&sort=age&ustate=N%2CU&zipr=20&atype=C&zip=59223&lat=50.7536&lon=3.12028"
+  )
+
+
 def find_similar_leads(full_df, target_row, max_results=6):
   """Détecte les fiches similaires déjà référencées dans la base pour la fiche consultée."""
   target_id = int(target_row["ID"])
@@ -186,6 +212,8 @@ def find_similar_leads(full_df, target_row, max_results=6):
           "Année": row.get("Année", ""),
           "KM": row.get("KM", ""),
           "Prix": row.get("Prix", ""),
+          "Lien": row.get("Lien", ""),
+          "Page": row.get("Page", 1),
           "Conseiller": str(row.get("Conseiller", "")).strip(),
           "Statut": str(row.get("Statut", "")).strip(),
           "Score": score,
@@ -1089,20 +1117,8 @@ else:
         )
         st.link_button(btn_label, raw_link, use_container_width=True)
       else:
-        raw_title = str(row_data["Titre"])
-        clean_query_text = re.sub(r"[^a-zA-Z0-9\s]", "", raw_title)
-        words = clean_query_text.split()
-        model_query = (
-            " ".join(words[:2]) if len(words) >= 2 else clean_query_text
-        )
+        fallback_url = build_external_ad_url(row_data)
         target_page = int(row_data["Page"])
-
-        safe_query = urllib.parse.quote(model_query)
-        fallback_url = (
-            f"https://www.autoscout24.be/fr/lst?q={safe_query}&page={target_page}"
-            "&fregfrom=2005&custtype=P&cy=B&damaged_listing=exclude&desc=1&kmto=200000"
-            "&pe_category=1%2C2%2C3&powertype=kw&sort=age&ustate=N%2CU&zipr=20&atype=C&zip=59223&lat=50.7536&lon=3.12028"
-        )
         st.link_button(
             f"🔍 Voir l'annonce sur AutoScout24 (Page {target_page})",
             fallback_url,
@@ -1252,12 +1268,24 @@ else:
               f"**#{sim_id}** - {sim['Titre']} ({sim['Année']})\n"
               f"💶 {sim['Prix']} € | 🛣️ {sim['KM']} km{cons_badge}{stat_badge}"
           )
-          if st.checkbox(
-              label_cb,
-              key=f"chk_sim_{selected_id}_{sim_id}",
-              help=f"Critères : {sim['Motif']}",
-          ):
-            checked_dup_ids.append(sim_id)
+          ext_url = build_external_ad_url(sim)
+
+          row_sim_c1, row_sim_c2 = st.columns([3.4, 1.15])
+          with row_sim_c1:
+            if st.checkbox(
+                label_cb,
+                key=f"chk_sim_{selected_id}_{sim_id}",
+                help=f"Critères : {sim['Motif']}",
+            ):
+              checked_dup_ids.append(sim_id)
+          with row_sim_c2:
+            st.markdown(
+                f'<a href="{ext_url}" target="_blank" rel="noopener noreferrer"'
+                ' style="display:inline-block;padding:4px 8px;border:1px solid'
+                ' rgba(128,128,128,0.35);border-radius:6px;text-decoration:none;font-size:0.82rem;text-align:center;">🔗'
+                " Ouvrir</a>",
+                unsafe_allow_html=True,
+            )
           st.caption(f"↳ *{sim['Motif']}*")
 
         if st.button(
